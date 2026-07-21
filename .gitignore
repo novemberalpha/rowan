@@ -1,0 +1,41 @@
+# Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+
+# Environment Variables / Private Keys
+.env
+.env.local
+.env.secret
+
+# Python cache / builds
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Video Captures & Extracted Frames (Gigabytes of binary files)
+captures/
+captures_detail/
+captures_appraisal/
+extracted_frames/
+calib_frames/
+test_extract_detail/
+
+# Local CSV Data Sheets (Contains personal inventory data)
+*.csv
+!examples/*.csv
+
+# System / IDE Files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
