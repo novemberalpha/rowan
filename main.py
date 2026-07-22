@@ -195,6 +195,8 @@ def main():
     def classify_frame(res):
         if not res:
             return "INVALID"
+        if res.species and (len(res.species) > 30 or "view_type" in res.species.lower() or "species:" in res.species.lower()):
+            return "INVALID"
         if res.cp > 9000:
             res.cp = 0
         v_type = getattr(res, "view_type", "INVALID").upper()
@@ -322,6 +324,19 @@ def main():
                 if args.delay > 0:
                     time.sleep(args.delay)
                 res = detail_parser.parse_detail_frame(meta["file_path"])
+                
+                # Check for prompt leakage
+                is_leakage = False
+                if res.species:
+                    s_lower = res.species.lower()
+                    if len(res.species) > 30 or "view_type" in s_lower or "species:" in s_lower or "combat power" in s_lower:
+                        is_leakage = True
+
+                if is_leakage:
+                    print(f"  [⚠️] Warning: Prompt leakage detected in detail frame {file_name}. Skipping cache stashing.")
+                    res = DetailViewResult(frame_file=file_name, species="Unknown", view_type="INVALID")
+                    return idx, res
+
                 print(f"  [✓] Parsed detail frame {idx+1}/{total_detail_frames} ({section_type}): {file_name} -> {res.species} CP {res.cp}.")
                 
                 with cache_lock:
@@ -424,6 +439,19 @@ def main():
                 if args.delay > 0:
                     time.sleep(args.delay)
                 res = appr_parser.parse_appraisal_frame(meta["file_path"])
+                
+                # Check for prompt leakage
+                is_leakage = False
+                if res.species:
+                    s_lower = res.species.lower()
+                    if len(res.species) > 30 or "view_type" in s_lower or "species:" in s_lower or "combat power" in s_lower:
+                        is_leakage = True
+
+                if is_leakage:
+                    print(f"  [⚠️] Warning: Prompt leakage detected in appraisal frame {file_name}. Skipping cache stashing.")
+                    res = AppraisalViewResult(frame_file=file_name, species="Unknown", star_rating=0, attack_iv=0, defense_iv=0, hp_iv=0, total_iv_percentage=0.0)
+                    return idx, res
+
                 print(f"  [✓] Parsed appraisal frame {idx+1}/{total_appr}: {file_name} -> {res.species} (IV: {res.total_iv_percentage}%).")
                 
                 with cache_lock:
