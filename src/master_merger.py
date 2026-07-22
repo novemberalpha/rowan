@@ -20,7 +20,8 @@ class MasterMerger:
         self,
         grid_items: List[PokemonGridItem],
         detail_results: Optional[List[DetailViewResult]] = None,
-        appraisal_results: Optional[List[AppraisalViewResult]] = None
+        appraisal_results: Optional[List[AppraisalViewResult]] = None,
+        verbose: bool = True
     ) -> str:
         """
         Merges Stage 1, Stage 2, and Stage 3 data by positional index and fingerprint.
@@ -181,14 +182,15 @@ class MasterMerger:
             writer.writeheader()
             writer.writerows(rows)
 
-        print("\n================ MASTER INVENTORY SUMMARY ================")
-        print(f" Master CSV File : {self.output_path.resolve()}")
-        print(f" Total Records   : {len(rows)} Pokémon cataloged")
-        if detail_results:
-            print(f" Detail Metadata : {len(detail_results)} records merged")
-        if appraisal_results:
-            print(f" Appraisal IVs   : {len(appraisal_results)} records merged")
-        print("===========================================================\n")
+        if verbose:
+            print("\n================ MASTER INVENTORY SUMMARY ================")
+            print(f" Master CSV File : {self.output_path.resolve()}")
+            print(f" Total Records   : {len(rows)} Pokémon cataloged")
+            if detail_results:
+                print(f" Detail Metadata : {len(detail_results)} records merged")
+            if appraisal_results:
+                print(f" Appraisal IVs   : {len(appraisal_results)} records merged")
+            print("===========================================================\n")
 
         return str(self.output_path.resolve())
 

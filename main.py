@@ -7,6 +7,8 @@ Stage 3 (Appraisal View IVs), and Master Merged CSV Export.
 
 import sys
 import time
+import json
+import threading
 import argparse
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -143,69 +145,90 @@ def main():
         grid_deduped_catalog = load_grid_csv(grid_csv_path)
 
     # -------------------------------------------------------------
-    # Stage 2: Detail View Metadata
+    # Upfront Frame and Cache Loading (Allows incremental merging & resume)
     # -------------------------------------------------------------
-    if args.stage in ["all", "detail"]:
-        print("\n▶ STAGE 2: Processing Detail View Video Segments...")
-        if Path(args.detail_dir).exists() and list(Path(args.detail_dir).glob("*.mp4")):
+    detail_frames = []
+    if Path(args.detail_dir).exists():
+        try:
             extractor_detail = FrameExtractor(output_dir="./extracted_frames/detail", frame_interval_sec=args.swipe_interval)
             detail_frames = extractor_detail.extract_from_directory(args.detail_dir, pattern="detail_*.mp4")
-            print(f"  Extracted {len(detail_frames)} detail keyframes.")
+            print(f"  [Index] Loaded {len(detail_frames)} detail keyframe paths.")
+        except Exception as e:
+            print(f"  Stage 2 Frame Loading Notice: {e}")
 
-            detail_parser = DetailParser(api_key=api_key, model_name=args.model)
-            total_detail_frames = len(detail_frames)
-            parsed_detail_raw = [None] * total_detail_frames
+    appr_frames = []
+    if Path(args.appraisal_dir).exists():
+        try:
+            extractor_appr = FrameExtractor(output_dir="./extracted_frames/appraisal", frame_interval_sec=args.swipe_interval)
+            appr_frames = extractor_appr.extract_from_directory(args.appraisal_dir, pattern="appr_*.mp4")
+            print(f"  [Index] Loaded {len(appr_frames)} appraisal keyframe paths.")
+        except Exception as e:
+            print(f"  Stage 3 Frame Loading Notice: {e}")
 
-            print(f"  Processing {total_detail_frames} detail frames in parallel using {args.workers} workers...")
+    # Load caches
+    detail_cache_path = "./detail_cache.json"
+    detail_cache = {}
+    if Path(detail_cache_path).exists():
+        try:
+            with open(detail_cache_path, "r") as f:
+                data = json.load(f)
+                for k, v in data.items():
+                    detail_cache[k] = DetailViewResult(**v)
+            print(f"  Loaded {len(detail_cache)} detail records from cache.")
+        except Exception as e:
+            print(f"  Warning: Failed to load detail cache: {e}")
 
-            def parse_one_detail(idx, meta):
-                section_type = "Top" if idx % 2 == 0 else "Bottom"
-                # Stagger startup
-                time.sleep((idx % args.workers) * 0.6)
-                if args.delay > 0:
-                    time.sleep(args.delay)
-                res = detail_parser.parse_detail_frame(meta["file_path"])
-                print(f"  [✓] Parsed detail frame {idx+1}/{total_detail_frames} ({section_type}): {Path(meta['file_path']).name} -> {res.species} CP {res.cp}.")
-                return idx, res
+    appr_cache_path = "./appraisal_cache.json"
+    appr_cache = {}
+    if Path(appr_cache_path).exists():
+        try:
+            with open(appr_cache_path, "r") as f:
+                data = json.load(f)
+                for k, v in data.items():
+                    appr_cache[k] = AppraisalViewResult(**v)
+            print(f"  Loaded {len(appr_cache)} appraisal records from cache.")
+        except Exception as e:
+            print(f"  Warning: Failed to load appraisal cache: {e}")
 
-            with ThreadPoolExecutor(max_workers=args.workers) as executor:
-                futures = [executor.submit(parse_one_detail, idx, meta) for idx, meta in enumerate(detail_frames)]
-                for fut in futures:
-                    idx, res = fut.result()
-                    parsed_detail_raw[idx] = res
+    cache_lock = threading.Lock()
 
-            # Group parsed_detail_raw into logical Pokémon records by matching consecutive TOP and BOTTOM frames
-            detail_results = []
-            
-            def classify_frame(res):
-                if not res:
-                    return "INVALID"
-                # suspicion filters
-                if res.cp > 9000:
-                    res.cp = 0
-                
-                # Trust the model's parsed view_type
-                v_type = getattr(res, "view_type", "INVALID").upper()
-                if v_type in ["TOP", "BOTTOM"]:
-                    return v_type
-                
-                has_bottom = bool(res.fast_move or res.charge_move_1 or res.catch_location or res.catch_date)
-                has_top = bool((res.cp and res.cp > 0) or res.hp_max or res.types)
-                
-                # Check for specific invalid states
-                if res.species == "Unknown" or res.species == ":null" or not res.species:
-                    if has_bottom:
-                        return "BOTTOM"
-                    return "INVALID"
-                
-                if has_top and not has_bottom:
-                    return "TOP"
-                elif has_bottom and not has_top:
-                    return "BOTTOM"
-                else:
-                    return "INVALID"
+    def classify_frame(res):
+        if not res:
+            return "INVALID"
+        if res.cp > 9000:
+            res.cp = 0
+        v_type = getattr(res, "view_type", "INVALID").upper()
+        if v_type in ["TOP", "BOTTOM"]:
+            return v_type
+        
+        has_bottom = bool(res.fast_move or res.charge_move_1 or res.catch_location or res.catch_date)
+        has_top = bool((res.cp and res.cp > 0) or res.hp_max or res.types)
+        
+        if res.species == "Unknown" or res.species == ":null" or not res.species:
+            if has_bottom:
+                return "BOTTOM"
+            return "INVALID"
+        
+        if has_top and not has_bottom:
+            return "TOP"
+        elif has_bottom and not has_top:
+            return "BOTTOM"
+        else:
+            return "INVALID"
 
-            # 1. Clean and classify all raw parsed results
+    def save_incremental_master():
+        # 1. Reconstruct parsed_detail_raw using detail_cache
+        parsed_detail_raw = []
+        for meta in detail_frames:
+            file_key = f"{meta['segment']}/{Path(meta['file_path']).name}"
+            if file_key in detail_cache:
+                parsed_detail_raw.append(detail_cache[file_key])
+            else:
+                parsed_detail_raw.append(None)
+
+        # 2. Group parsed_detail_raw into detail_results
+        detail_results = []
+        if any(x is not None for x in parsed_detail_raw):
             classified_frames = []
             for r in parsed_detail_raw:
                 if r is None:
@@ -214,13 +237,126 @@ def main():
                 if c != "INVALID":
                     classified_frames.append((c, r))
 
-            # 2. Iterate and pair TOP + BOTTOM sequences
             idx = 0
             while idx < len(classified_frames):
                 c_type, res = classified_frames[idx]
-                
                 if c_type == "TOP":
-                    # We found a TOP view. Let's merge any consecutive TOP views of the same species
+                    merged_top = res
+                    next_idx = idx + 1
+                    while next_idx < len(classified_frames):
+                        nt, nr = classified_frames[next_idx]
+                        if nt == "TOP" and nr.species.strip().lower() == merged_top.species.strip().lower():
+                            merged_top.merge_with(nr)
+                            next_idx += 1
+                        else:
+                            break
+
+                    merged_bot = None
+                    bot_search_idx = next_idx
+                    while bot_search_idx < min(next_idx + 3, len(classified_frames)):
+                        bt, br = classified_frames[bot_search_idx]
+                        if bt == "BOTTOM":
+                            br_species = br.species.strip().lower() if br.species else ""
+                            if not br_species or br_species == "unknown" or br_species == merged_top.species.strip().lower():
+                                merged_bot = br
+                                while bot_search_idx + 1 < len(classified_frames):
+                                    nbt, nbr = classified_frames[bot_search_idx + 1]
+                                    nbr_species = nbr.species.strip().lower() if nbr.species else ""
+                                    if nbt == "BOTTOM" and (not nbr_species or nbr_species == "unknown" or nbr_species == merged_top.species.strip().lower()):
+                                        merged_bot.merge_with(nbr)
+                                        bot_search_idx += 1
+                                    else:
+                                        break
+                                break
+                        bot_search_idx += 1
+
+                    if merged_bot:
+                        merged_top.merge_with(merged_bot)
+                        idx = max(next_idx, bot_search_idx + 1)
+                    else:
+                        idx = next_idx
+                    detail_results.append(merged_top)
+                else:
+                    detail_results.append(res)
+                    idx += 1
+
+        # 3. Reconstruct appraisal_results using appr_cache
+        appraisal_results = []
+        for meta in appr_frames:
+            file_key = f"{meta['segment']}/{Path(meta['file_path']).name}"
+            if file_key in appr_cache:
+                appraisal_results.append(appr_cache[file_key])
+            else:
+                appraisal_results.append(None)
+
+        # 4. Merge and write to CSV
+        merger = MasterMerger(args.output_csv)
+        merger.merge_and_export(
+            grid_items=grid_deduped_catalog,
+            detail_results=detail_results if detail_results else None,
+            appraisal_results=appraisal_results if any(x is not None for x in appraisal_results) else None,
+            verbose=False
+        )
+
+    # -------------------------------------------------------------
+    # Stage 2: Detail View Metadata
+    # -------------------------------------------------------------
+    if args.stage in ["all", "detail"]:
+        print("\n▶ STAGE 2: Processing Detail View Video Segments...")
+        if detail_frames:
+            detail_parser = DetailParser(api_key=api_key, model_name=args.model)
+            total_detail_frames = len(detail_frames)
+            parsed_detail_raw = [None] * total_detail_frames
+
+            print(f"  Processing {total_detail_frames} detail frames in parallel using {args.workers} workers...")
+
+            def parse_one_detail(idx, meta):
+                file_name = Path(meta["file_path"]).name
+                file_key = f"{meta['segment']}/{file_name}"
+                if file_key in detail_cache:
+                    return idx, detail_cache[file_key]
+
+                section_type = "Top" if idx % 2 == 0 else "Bottom"
+                # Stagger startup
+                time.sleep((idx % args.workers) * 0.6)
+                if args.delay > 0:
+                    time.sleep(args.delay)
+                res = detail_parser.parse_detail_frame(meta["file_path"])
+                print(f"  [✓] Parsed detail frame {idx+1}/{total_detail_frames} ({section_type}): {file_name} -> {res.species} CP {res.cp}.")
+                
+                with cache_lock:
+                    detail_cache[file_key] = res
+                    try:
+                        with open(detail_cache_path, "w") as f:
+                            json.dump({k: v.model_dump() for k, v in detail_cache.items()}, f, indent=2)
+                        save_incremental_master()
+                    except Exception as e:
+                        print(f"  Warning: Failed to save detail cache/incremental CSV: {e}")
+                return idx, res
+
+            with ThreadPoolExecutor(max_workers=args.workers) as executor:
+                futures = [executor.submit(parse_one_detail, idx, meta) for idx, meta in enumerate(detail_frames)]
+                for fut in futures:
+                    try:
+                        idx, res = fut.result()
+                        parsed_detail_raw[idx] = res
+                    except Exception as e:
+                        print(f"\n[⚠️ Stage 2 Error] Failed to process a detail frame: {e}")
+
+            # Re-group parsed_detail_raw into final detail_results list for this run
+            detail_results = []
+            classified_frames = []
+            for r in parsed_detail_raw:
+                if r is None:
+                    continue
+                c = classify_frame(r)
+                if c != "INVALID":
+                    classified_frames.append((c, r))
+
+            idx = 0
+            while idx < len(classified_frames):
+                c_type, res = classified_frames[idx]
+                if c_type == "TOP":
                     merged_top = res
                     next_idx = idx + 1
                     while next_idx < len(classified_frames):
@@ -231,17 +367,14 @@ def main():
                         else:
                             break
                     
-                    # Now search for the next BOTTOM view of the same species or close proximity (up to 3 steps away)
                     merged_bot = None
                     bot_search_idx = next_idx
                     while bot_search_idx < min(next_idx + 3, len(classified_frames)):
                         bt, br = classified_frames[bot_search_idx]
                         if bt == "BOTTOM":
-                            # Match if same species, or if the bottom species is not specified
                             br_species = br.species.strip().lower() if br.species else ""
                             if not br_species or br_species == "unknown" or br_species == merged_top.species.strip().lower():
                                 merged_bot = br
-                                # Also merge any consecutive bottom frames
                                 while bot_search_idx + 1 < len(classified_frames):
                                     nbt, nbr = classified_frames[bot_search_idx + 1]
                                     nbr_species = nbr.species.strip().lower() if nbr.species else ""
@@ -255,16 +388,12 @@ def main():
                     
                     if merged_bot:
                         merged_top.merge_with(merged_bot)
-                        # Skip past the matched bottom frames
                         idx = max(next_idx, bot_search_idx + 1)
                     else:
                         idx = next_idx
                     
                     detail_results.append(merged_top)
-                
                 else:
-                    # It is a BOTTOM view without a preceding TOP. 
-                    # Let's save it as is and advance.
                     detail_results.append(res)
                     idx += 1
 
@@ -277,11 +406,7 @@ def main():
     # -------------------------------------------------------------
     if args.stage in ["all", "appraisal"]:
         print("\n▶ STAGE 3: Processing Appraisal View Video Segments...")
-        if Path(args.appraisal_dir).exists() and list(Path(args.appraisal_dir).glob("*.mp4")):
-            extractor_appr = FrameExtractor(output_dir="./extracted_frames/appraisal", frame_interval_sec=args.swipe_interval)
-            appr_frames = extractor_appr.extract_from_directory(args.appraisal_dir, pattern="appr_*.mp4")
-            print(f"  Extracted {len(appr_frames)} appraisal keyframes.")
-
+        if appr_frames:
             appr_parser = AppraisalParser(api_key=api_key, model_name=args.model)
             total_appr = len(appr_frames)
             appraisal_results = [None] * total_appr
@@ -289,31 +414,121 @@ def main():
             print(f"  Processing {total_appr} appraisal frames in parallel using {args.workers} workers...")
 
             def parse_one_appr(idx, meta):
+                file_name = Path(meta["file_path"]).name
+                file_key = f"{meta['segment']}/{file_name}"
+                if file_key in appr_cache:
+                    return idx, appr_cache[file_key]
+
                 # Stagger startup
                 time.sleep((idx % args.workers) * 0.6)
                 if args.delay > 0:
                     time.sleep(args.delay)
                 res = appr_parser.parse_appraisal_frame(meta["file_path"])
-                print(f"  [✓] Parsed appraisal frame {idx+1}/{total_appr}: {Path(meta['file_path']).name} -> {res.species} (IV: {res.total_iv_percentage}%).")
+                print(f"  [✓] Parsed appraisal frame {idx+1}/{total_appr}: {file_name} -> {res.species} (IV: {res.total_iv_percentage}%).")
+                
+                with cache_lock:
+                    appr_cache[file_key] = res
+                    try:
+                        with open(appr_cache_path, "w") as f:
+                            json.dump({k: v.model_dump() for k, v in appr_cache.items()}, f, indent=2)
+                        save_incremental_master()
+                    except Exception as e:
+                        print(f"  Warning: Failed to save appraisal cache/incremental CSV: {e}")
                 return idx, res
 
             with ThreadPoolExecutor(max_workers=args.workers) as executor:
                 futures = [executor.submit(parse_one_appr, idx, meta) for idx, meta in enumerate(appr_frames)]
                 for fut in futures:
-                    idx, res = fut.result()
-                    appraisal_results[idx] = res
+                    try:
+                        idx, res = fut.result()
+                        appraisal_results[idx] = res
+                    except Exception as e:
+                        print(f"\n[⚠️ Stage 3 Error] Failed to process an appraisal frame: {e}")
         else:
             print(f"  Notice: No appraisal video segments found in {args.appraisal_dir}. Skipping Stage 3.")
 
     # -------------------------------------------------------------
-    # Master Merge & Export
+    # Master Merge & Export (Stage 4)
     # -------------------------------------------------------------
     print("\n▶ STAGE 4: Generating Master Merged Inventory CSV...")
+    
+    # Final reconstruction of detail_results using cache
+    detail_results = []
+    parsed_detail_raw = []
+    for meta in detail_frames:
+        file_key = f"{meta['segment']}/{Path(meta['file_path']).name}"
+        if file_key in detail_cache:
+            parsed_detail_raw.append(detail_cache[file_key])
+        else:
+            parsed_detail_raw.append(None)
+    
+    if any(x is not None for x in parsed_detail_raw):
+        classified_frames = []
+        for r in parsed_detail_raw:
+            if r is None:
+                continue
+            c = classify_frame(r)
+            if c != "INVALID":
+                classified_frames.append((c, r))
+
+        idx = 0
+        while idx < len(classified_frames):
+            c_type, res = classified_frames[idx]
+            if c_type == "TOP":
+                merged_top = res
+                next_idx = idx + 1
+                while next_idx < len(classified_frames):
+                    nt, nr = classified_frames[next_idx]
+                    if nt == "TOP" and nr.species.strip().lower() == merged_top.species.strip().lower():
+                        merged_top.merge_with(nr)
+                        next_idx += 1
+                    else:
+                        break
+
+                merged_bot = None
+                bot_search_idx = next_idx
+                while bot_search_idx < min(next_idx + 3, len(classified_frames)):
+                    bt, br = classified_frames[bot_search_idx]
+                    if bt == "BOTTOM":
+                        br_species = br.species.strip().lower() if br.species else ""
+                        if not br_species or br_species == "unknown" or br_species == merged_top.species.strip().lower():
+                            merged_bot = br
+                            while bot_search_idx + 1 < len(classified_frames):
+                                nbt, nbr = classified_frames[bot_search_idx + 1]
+                                nbr_species = nbr.species.strip().lower() if nbr.species else ""
+                                if nbt == "BOTTOM" and (not nbr_species or nbr_species == "unknown" or nbr_species == merged_top.species.strip().lower()):
+                                    merged_bot.merge_with(nbr)
+                                    bot_search_idx += 1
+                                else:
+                                    break
+                            break
+                    bot_search_idx += 1
+
+                if merged_bot:
+                    merged_top.merge_with(merged_bot)
+                    idx = max(next_idx, bot_search_idx + 1)
+                else:
+                    idx = next_idx
+                detail_results.append(merged_top)
+            else:
+                detail_results.append(res)
+                idx += 1
+
+    # Final reconstruction of appraisal_results using cache
+    appraisal_results = []
+    for meta in appr_frames:
+        file_key = f"{meta['segment']}/{Path(meta['file_path']).name}"
+        if file_key in appr_cache:
+            appraisal_results.append(appr_cache[file_key])
+        else:
+            appraisal_results.append(None)
+
     merger = MasterMerger(args.output_csv)
     master_csv = merger.merge_and_export(
         grid_items=grid_deduped_catalog,
         detail_results=detail_results if detail_results else None,
-        appraisal_results=appraisal_results if appraisal_results else None
+        appraisal_results=appraisal_results if any(x is not None for x in appraisal_results) else None,
+        verbose=True
     )
 
     print(f"Multi-Stage Pipeline completed successfully! Master output: {master_csv}")
