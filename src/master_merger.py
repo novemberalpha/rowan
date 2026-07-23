@@ -6,11 +6,29 @@ records into a unified master inventory CSV.
 """
 
 import csv
+import difflib
 from pathlib import Path
 from typing import List, Dict, Optional
 from src.vision_parser import PokemonGridItem
 from src.detail_parser import DetailViewResult
 from src.appraisal_parser import AppraisalViewResult
+
+class HashablePokemon:
+    def __init__(self, species: Optional[str], cp: Optional[int]):
+        self.species = species.strip().lower() if species else ""
+        self.cp = cp if cp else 0
+
+    def __hash__(self):
+        return hash(self.species)
+
+    def __eq__(self, other):
+        if not isinstance(other, HashablePokemon):
+            return False
+        if self.species != other.species:
+            return False
+        if self.cp == 0 or other.cp == 0:
+            return True
+        return abs(self.cp - other.cp) <= 15
 
 class MasterMerger:
     def __init__(self, output_path: str = "./master_inventory.csv"):
@@ -20,7 +38,8 @@ class MasterMerger:
         self,
         grid_items: List[PokemonGridItem],
         detail_results: Optional[List[DetailViewResult]] = None,
-        appraisal_results: Optional[List[AppraisalViewResult]] = None
+        appraisal_results: Optional[List[AppraisalViewResult]] = None,
+        verbose: bool = True
     ) -> str:
         """
         Merges Stage 1, Stage 2, and Stage 3 data by positional index and fingerprint.
@@ -67,74 +86,57 @@ class MasterMerger:
         rows = []
         total_items = len(grid_items)
 
-        detail_idx = 0
-        appr_idx = 0
+        # Pre-align detail results using SequenceMatcher
+        detail_matches = {}
+        if detail_results:
+            A_detail = [HashablePokemon(g.species, g.cp) for g in grid_items]
+            B_detail = [HashablePokemon(d.species, d.cp) for d in detail_results]
+            sm_detail = difflib.SequenceMatcher(None, A_detail, B_detail)
+            for block in sm_detail.get_matching_blocks():
+                a_start, b_start, size = block
+                for offset in range(size):
+                    detail_matches[a_start + offset] = b_start + offset
+
+        # Pre-align appraisal results using SequenceMatcher (after deduplicating consecutive matches)
+        appraisal_matches = {}
+        if appraisal_results:
+            deduped_appr = []
+            appr_map = []
+            idx = 0
+            while idx < len(appraisal_results):
+                a = appraisal_results[idx]
+                if a is None:
+                    idx += 1
+                    continue
+                next_idx = idx + 1
+                while next_idx < len(appraisal_results):
+                    na = appraisal_results[next_idx]
+                    if na and na.species == a.species and na.cp == a.cp:
+                        next_idx += 1
+                    else:
+                        break
+                deduped_appr.append(a)
+                appr_map.append(idx)
+                idx = next_idx
+
+            A_appr = [HashablePokemon(g.species, g.cp) for g in grid_items]
+            B_appr = [HashablePokemon(a.species, a.cp) for a in deduped_appr]
+            sm_appr = difflib.SequenceMatcher(None, A_appr, B_appr)
+            for block in sm_appr.get_matching_blocks():
+                a_start, b_start, size = block
+                for offset in range(size):
+                    appraisal_matches[a_start + offset] = appr_map[b_start + offset]
 
         for i in range(total_items):
             grid = grid_items[i]
-            grid_species_lower = grid.species.strip().lower()
 
-            # Find matching detail result
             detail = None
-            if detail_results:
-                matched_detail_idx = -1
-                # 1. Look ahead in a window of 15 items for species + CP match
-                for scan_offset in range(15):
-                    idx = detail_idx + scan_offset
-                    if idx >= len(detail_results):
-                        break
-                    d = detail_results[idx]
-                    d_species = d.species.strip().lower() if d.species else ""
-                    if d_species == grid_species_lower and d.cp > 0 and abs(d.cp - grid.cp) <= 15:
-                        matched_detail_idx = idx
-                        break
-                
-                # 2. If no species + CP match, look for species-only match in next 3 items
-                if matched_detail_idx == -1:
-                    for scan_offset in range(3):
-                        idx = detail_idx + scan_offset
-                        if idx >= len(detail_results):
-                            break
-                        d = detail_results[idx]
-                        d_species = d.species.strip().lower() if d.species else ""
-                        if d_species == grid_species_lower:
-                            matched_detail_idx = idx
-                            break
-                
-                if matched_detail_idx != -1:
-                    detail = detail_results[matched_detail_idx]
-                    detail_idx = matched_detail_idx + 1
+            if detail_results and i in detail_matches:
+                detail = detail_results[detail_matches[i]]
 
-            # Find matching appraisal result
             appraisal = None
-            if appraisal_results:
-                matched_appr_idx = -1
-                # 1. Look ahead in a window of 15 items for species + CP match
-                for scan_offset in range(15):
-                    idx = appr_idx + scan_offset
-                    if idx >= len(appraisal_results):
-                        break
-                    a = appraisal_results[idx]
-                    a_species = a.species.strip().lower() if a.species else ""
-                    if a_species == grid_species_lower and a.cp > 0 and abs(a.cp - grid.cp) <= 15:
-                        matched_appr_idx = idx
-                        break
-                
-                # 2. If no species + CP match, look for species-only match in next 3 items
-                if matched_appr_idx == -1:
-                    for scan_offset in range(3):
-                        idx = appr_idx + scan_offset
-                        if idx >= len(appraisal_results):
-                            break
-                        a = appraisal_results[idx]
-                        a_species = a.species.strip().lower() if a.species else ""
-                        if a_species == grid_species_lower:
-                            matched_appr_idx = idx
-                            break
-
-                if matched_appr_idx != -1:
-                    appraisal = appraisal_results[matched_appr_idx]
-                    appr_idx = matched_appr_idx + 1
+            if appraisal_results and i in appraisal_matches:
+                appraisal = appraisal_results[appraisal_matches[i]]
 
             types_str = ", ".join(detail.types) if (detail and detail.types) else ""
 
@@ -181,14 +183,15 @@ class MasterMerger:
             writer.writeheader()
             writer.writerows(rows)
 
-        print("\n================ MASTER INVENTORY SUMMARY ================")
-        print(f" Master CSV File : {self.output_path.resolve()}")
-        print(f" Total Records   : {len(rows)} Pokémon cataloged")
-        if detail_results:
-            print(f" Detail Metadata : {len(detail_results)} records merged")
-        if appraisal_results:
-            print(f" Appraisal IVs   : {len(appraisal_results)} records merged")
-        print("===========================================================\n")
+        if verbose:
+            print("\n================ MASTER INVENTORY SUMMARY ================")
+            print(f" Master CSV File : {self.output_path.resolve()}")
+            print(f" Total Records   : {len(rows)} Pokémon cataloged")
+            if detail_results:
+                print(f" Detail Metadata : {len(detail_results)} records merged")
+            if appraisal_results:
+                print(f" Appraisal IVs   : {len(appraisal_results)} records merged")
+            print("===========================================================\n")
 
         return str(self.output_path.resolve())
 

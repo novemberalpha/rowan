@@ -20,6 +20,7 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+*_cache.json
 
 # Video Captures & Extracted Frames (Gigabytes of binary files)
 captures/
