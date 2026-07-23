@@ -29,26 +29,31 @@ class FrameExtractor:
         seg_output_dir = self.output_dir / segment_name
         seg_output_dir.mkdir(parents=True, exist_ok=True)
 
-        print(f"[FrameExtractor] Extracting frames from {video_path.name} at ~{self.frame_interval_sec}s cadence...")
-        
-        # ffmpeg command: extract 1 frame every frame_interval_sec
-        fps_filter = f"fps=1/{self.frame_interval_sec}"
-        output_pattern = str(seg_output_dir / "frame_%04d.png")
+        existing_files = sorted(list(seg_output_dir.glob("frame_*.png")))
+        if existing_files:
+            print(f"[FrameExtractor] Found {len(existing_files)} pre-extracted frames in {seg_output_dir}. Skipping FFmpeg.")
+            extracted_files = existing_files
+        else:
+            print(f"[FrameExtractor] Extracting frames from {video_path.name} at ~{self.frame_interval_sec}s cadence...")
+            
+            # ffmpeg command: extract 1 frame every frame_interval_sec
+            fps_filter = f"fps=1/{self.frame_interval_sec}"
+            output_pattern = str(seg_output_dir / "frame_%04d.png")
 
-        cmd = [
-            "ffmpeg",
-            "-i", str(video_path),
-            "-vf", fps_filter,
-            output_pattern,
-            "-y"
-        ]
+            cmd = [
+                "ffmpeg",
+                "-i", str(video_path),
+                "-vf", fps_filter,
+                output_pattern,
+                "-y"
+            ]
 
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg extraction failed for {video_path.name} (exit code: {result.returncode})")
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode != 0:
+                raise RuntimeError(f"FFmpeg extraction failed for {video_path.name} (exit code: {result.returncode})")
 
-        extracted_files = sorted(list(seg_output_dir.glob("frame_*.png")))
-        print(f"[FrameExtractor] Extracted {len(extracted_files)} frames to {seg_output_dir}")
+            extracted_files = sorted(list(seg_output_dir.glob("frame_*.png")))
+            print(f"[FrameExtractor] Extracted {len(extracted_files)} frames to {seg_output_dir}")
 
         metadata_list = []
         for idx, frame_path in enumerate(extracted_files):

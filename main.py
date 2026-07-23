@@ -319,8 +319,9 @@ def main():
                     return idx, detail_cache[file_key]
 
                 section_type = "Top" if idx % 2 == 0 else "Bottom"
-                # Stagger startup
-                time.sleep((idx % args.workers) * 0.6)
+                # Stagger startup only for the initial workers batch
+                if idx < args.workers:
+                    time.sleep(idx * 0.6)
                 if args.delay > 0:
                     time.sleep(args.delay)
                 res = detail_parser.parse_detail_frame(meta["file_path"])
@@ -434,8 +435,9 @@ def main():
                 if file_key in appr_cache:
                     return idx, appr_cache[file_key]
 
-                # Stagger startup
-                time.sleep((idx % args.workers) * 0.6)
+                # Stagger startup only for the initial workers batch
+                if idx < args.workers:
+                    time.sleep(idx * 0.6)
                 if args.delay > 0:
                     time.sleep(args.delay)
                 res = appr_parser.parse_appraisal_frame(meta["file_path"])

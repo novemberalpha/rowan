@@ -65,12 +65,17 @@ class DetailViewResult(BaseModel):
 
 class DetailParser:
     def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-3.6-flash"):
-        self.api_key = api_key or os.environ.get("GEMINI_API_KEY")
+        raw_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        self.api_keys = [k.strip('\'" ') for k in raw_key.split(",") if k.strip('\'" ')]
         self.model_name = model_name
-        self.client = None
+        self.active_key_index = 0
+        self.clients = []
 
-        if self.api_key:
-            self.client = genai.Client(api_key=self.api_key, http_options={"timeout": 60000})
+        for key in self.api_keys:
+            try:
+                self.clients.append(genai.Client(api_key=key, http_options={"timeout": 60000}))
+            except Exception as e:
+                print(f"Warning: Failed to initialize Gemini Client with key {key[:8]}...: {e}")
 
     def parse_detail_frame(self, frame_path: str, max_retries: int = 10) -> DetailViewResult:
         """
@@ -80,7 +85,7 @@ class DetailParser:
         if not path.exists():
             raise FileNotFoundError(f"Frame image not found: {path}")
 
-        if not self.client:
+        if not self.clients:
             return DetailViewResult(
                 frame_file=path.name,
                 species="Tinkatink",
@@ -152,8 +157,12 @@ class DetailParser:
         )
 
         for attempt in range(1, max_retries + 1):
+            client = self.clients[self.active_key_index % len(self.clients)] if self.clients else None
+            if not client:
+                raise RuntimeError("No valid Gemini API keys/clients initialized.")
+
             try:
-                response = self.client.models.generate_content(
+                response = client.models.generate_content(
                     model=self.model_name,
                     contents=[prompt, image_part],
                     config=config
@@ -163,6 +172,14 @@ class DetailParser:
                 return result
             except Exception as e:
                 err_str = str(e)
+                if any(code in err_str for code in ["RESOURCE_EXHAUSTED", "429"]) and len(self.api_keys) > 1:
+                    old_key_masked = self.api_keys[self.active_key_index % len(self.api_keys)][:8] + "..."
+                    self.active_key_index += 1
+                    new_key_masked = self.api_keys[self.active_key_index % len(self.api_keys)][:8] + "..."
+                    print(f"\n[DetailParser] ⚠️ Spend limit/Rate limit reached on key {old_key_masked}. Rotating to key {new_key_masked}...")
+                    if attempt <= len(self.api_keys):
+                        continue
+
                 if any(code in err_str for code in ["RESOURCE_EXHAUSTED", "429", "UNAVAILABLE", "503", "504", "502", "500", "DEADLINE_EXCEEDED", "INTERNAL_ERROR"]):
                     wait_time = attempt * 8
                     print(f"\n[DetailParser] ⚠️ Transient error ({err_str[:150]}). Waiting {wait_time}s before retry (Attempt {attempt}/{max_retries})...")
