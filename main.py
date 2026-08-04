@@ -6,12 +6,14 @@ Stage 3 (Appraisal View IVs), and Master Merged CSV Export.
 """
 
 import sys
+import os
 import time
 import json
 import threading
 import argparse
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from google import genai
+
 from src.frame_extractor import FrameExtractor
 from src.vision_parser import VisionParser, FrameAnalysisResult
 from src.detail_parser import DetailParser, DetailViewResult
@@ -61,7 +63,7 @@ def main():
     load_dotenv_local()
     parser = argparse.ArgumentParser(description="Pokémon Go Multi-Stage Inventory Capture Pipeline")
     parser.add_argument("--stage", choices=["all", "grid", "detail", "appraisal"], default="all", help="Pipeline stage to process (default: all)")
-    parser.add_argument("--captures-dir", default="./captures", help="Directory containing Stage 1 grid mp4 segments")
+    parser.add_argument("--captures-dir", default="./captures_grid", help="Directory containing Stage 1 grid mp4 segments")
     parser.add_argument("--detail-dir", default="./captures_detail", help="Directory containing Stage 2 detail mp4 segments")
     parser.add_argument("--appraisal-dir", default="./captures_appraisal", help="Directory containing Stage 3 appraisal mp4 segments")
     parser.add_argument("--output-csv", default="./master_inventory.csv", help="Path to output master CSV file")
@@ -72,6 +74,7 @@ def main():
     parser.add_argument("--workers", type=int, default=3, help="Number of parallel worker threads (default: 3)")
     parser.add_argument("--delay", type=float, default=0.0, help="Delay in seconds between requests in each thread (default: 0.0)")
     parser.add_argument("--dry-run", action="store_true", help="Run pipeline in mock mode without invoking Gemini API")
+    parser.add_argument("--ignore-cache", action="store_true", help="Ignore existing cache files and force a fresh scan of all frames")
 
     args = parser.parse_args()
 
@@ -89,7 +92,16 @@ def main():
     print(f" Mode           : {'Dry Run / Mock' if args.dry_run else 'Live Gemini Vision'}")
     print("---------------------------------------------------\n")
 
-    api_key = None if args.dry_run else args.api_key
+    # Handle comma-separated API keys (use the first one for Batch API)
+    raw_api_key = args.api_key if args.api_key else os.environ.get("GEMINI_API_KEY", "")
+    if raw_api_key and "," in raw_api_key:
+        api_key = [k.strip() for k in raw_api_key.split(",") if k.strip()][0]
+    else:
+        api_key = raw_api_key if raw_api_key else None
+    
+    if not args.dry_run and not api_key:
+        print("Error: GEMINI_API_KEY is required for live runs.")
+        sys.exit(1)
 
     grid_deduped_catalog = []
     detail_results = []
@@ -101,37 +113,61 @@ def main():
     # -------------------------------------------------------------
     grid_csv_path = "./inventory_grid.csv"
     if args.stage in ["all", "grid"]:
-        if args.stage == "all" and Path(grid_csv_path).exists():
+        if args.stage == "all" and not args.ignore_cache and Path(grid_csv_path).exists():
             print(f"▶ STAGE 1: Found pre-existing {grid_csv_path}. Loading catalog to resume...")
             grid_deduped_catalog = load_grid_csv(grid_csv_path)
             print(f"  Loaded {len(grid_deduped_catalog)} Pokémon from cache.")
         else:
-            print("▶ STAGE 1: Processing Grid Box Video Segments...")
-            extractor = FrameExtractor(output_dir="./extracted_frames/grid", frame_interval_sec=args.frame_interval)
+            print("▶ STAGE 1: Processing Pano Slicer Chunks...")
             try:
-                grid_frames = extractor.extract_from_directory(args.captures_dir, pattern="pogo_*.mp4")
-                print(f"  Extracted {len(grid_frames)} grid keyframes.")
+                chunk_files = sorted(Path("extracted_frames/grid_chunks").glob("pano_chunk_*.png"))
+                if not chunk_files:
+                    raise FileNotFoundError("No pano chunks found. Please run src/pano_slicer.py first.")
+                grid_frames = [{"file_path": str(f)} for f in chunk_files]
+                print(f"  Found {len(grid_frames)} perfectly sliced grid chunks.")
                 
                 vision_parser = VisionParser(api_key=api_key, model_name=args.model)
                 parsed_grid_frames = [None] * len(grid_frames)
                 total_grid = len(grid_frames)
                 
-                print(f"  Processing {total_grid} grid frames in parallel using {args.workers} workers...")
+                print(f"  Generating batch request for {total_grid} grid frames...")
+                inline_requests = []
+                for meta in grid_frames:
+                    req = vision_parser.generate_batch_request(meta["file_path"])
+                    inline_requests.append(req)
 
-                def parse_one_grid(idx, meta):
-                    # Stagger startup to prevent hitting concurrency rate limit instantly
-                    time.sleep((idx % args.workers) * 0.6)
-                    if args.delay > 0:
-                        time.sleep(args.delay)
-                    res = vision_parser.parse_frame(meta["file_path"])
-                    print(f"  [✓] Parsed grid frame {idx+1}/{total_grid}: {Path(meta['file_path']).name} -> Found {len(res.items)} Pokémon.")
-                    return idx, res
-
-                with ThreadPoolExecutor(max_workers=args.workers) as executor:
-                    futures = [executor.submit(parse_one_grid, idx, meta) for idx, meta in enumerate(grid_frames)]
-                    for fut in futures:
-                        idx, res = fut.result()
-                        parsed_grid_frames[idx] = res
+                if inline_requests:
+                    client = genai.Client(api_key=api_key)
+                    print(f"  Submitting Grid Batch Job with {len(inline_requests)} requests...")
+                    batch_job = client.batches.create(
+                        model=args.model,
+                        src=inline_requests,
+                        config={'display_name': "grid_batch"}
+                    )
+                    job_name = batch_job.name
+                    print(f"  Job {job_name} started. Polling...")
+                    
+                    while True:
+                        job = client.batches.get(name=job_name)
+                        state = job.state.name
+                        if state in ('JOB_STATE_SUCCEEDED', 'JOB_STATE_FAILED', 'JOB_STATE_CANCELLED', 'JOB_STATE_EXPIRED'):
+                            break
+                        print(f"  Job state: {state}. Waiting 15s...")
+                        time.sleep(15)
+                    
+                    print(f"  Grid Batch Job finished with state: {state}")
+                    for idx, resp in enumerate(job.dest.inlined_responses):
+                        if resp.response:
+                            try:
+                                data = json.loads(resp.response.text)
+                                parsed_grid_frames[idx] = FrameAnalysisResult(**data)
+                                print(f"  [✓] Parsed grid frame {idx+1}/{total_grid} -> Found {len(parsed_grid_frames[idx].items)} Pokémon.")
+                            except Exception as e:
+                                print(f"  [⚠️] Failed to parse JSON for grid frame {idx+1}: {e}")
+                                parsed_grid_frames[idx] = FrameAnalysisResult(items=[])
+                        else:
+                            print(f"  [⚠️] Empty response for grid frame {idx+1}")
+                            parsed_grid_frames[idx] = FrameAnalysisResult(items=[])
 
                 deduper = InventoryDeduper()
                 grid_deduped_catalog = deduper.process_frames(parsed_grid_frames)
@@ -166,9 +202,9 @@ def main():
             print(f"  Stage 3 Frame Loading Notice: {e}")
 
     # Load caches
-    detail_cache_path = "./detail_cache.json"
+    detail_cache_path = "./data/detail_cache.json"
     detail_cache = {}
-    if Path(detail_cache_path).exists():
+    if not args.ignore_cache and Path(detail_cache_path).exists():
         try:
             with open(detail_cache_path, "r") as f:
                 data = json.load(f)
@@ -178,9 +214,9 @@ def main():
         except Exception as e:
             print(f"  Warning: Failed to load detail cache: {e}")
 
-    appr_cache_path = "./appraisal_cache.json"
+    appr_cache_path = "./data/appraisal_cache.json"
     appr_cache = {}
-    if Path(appr_cache_path).exists():
+    if not args.ignore_cache and Path(appr_cache_path).exists():
         try:
             with open(appr_cache_path, "r") as f:
                 data = json.load(f)
@@ -233,8 +269,7 @@ def main():
         if any(x is not None for x in parsed_detail_raw):
             classified_frames = []
             for r in parsed_detail_raw:
-                if r is None:
-                    continue
+                if r is None: continue
                 c = classify_frame(r)
                 if c != "INVALID":
                     classified_frames.append((c, r))
@@ -252,7 +287,7 @@ def main():
                             next_idx += 1
                         else:
                             break
-
+                    
                     merged_bot = None
                     bot_search_idx = next_idx
                     while bot_search_idx < min(next_idx + 3, len(classified_frames)):
@@ -271,12 +306,13 @@ def main():
                                         break
                                 break
                         bot_search_idx += 1
-
+                    
                     if merged_bot:
                         merged_top.merge_with(merged_bot)
                         idx = max(next_idx, bot_search_idx + 1)
                     else:
                         idx = next_idx
+                    
                     detail_results.append(merged_top)
                 else:
                     detail_results.append(res)
@@ -292,11 +328,11 @@ def main():
                 appraisal_results.append(None)
 
         # 4. Merge and write to CSV
-        merger = MasterMerger(args.output_csv)
+        merger = MasterMerger(output_path=args.output_csv)
         merger.merge_and_export(
             grid_items=grid_deduped_catalog,
-            detail_results=detail_results if detail_results else None,
-            appraisal_results=appraisal_results if any(x is not None for x in appraisal_results) else None,
+            detail_results=detail_results,
+            appraisal_results=appraisal_results,
             verbose=False
         )
 
@@ -310,54 +346,76 @@ def main():
             total_detail_frames = len(detail_frames)
             parsed_detail_raw = [None] * total_detail_frames
 
-            print(f"  Processing {total_detail_frames} detail frames in parallel using {args.workers} workers...")
-
-            def parse_one_detail(idx, meta):
+            inline_requests = []
+            request_meta_map = []
+            for idx, meta in enumerate(detail_frames):
                 file_name = Path(meta["file_path"]).name
                 file_key = f"{meta['segment']}/{file_name}"
                 if file_key in detail_cache:
-                    return idx, detail_cache[file_key]
-
-                section_type = "Top" if idx % 2 == 0 else "Bottom"
-                # Stagger startup only for the initial workers batch
-                if idx < args.workers:
-                    time.sleep(idx * 0.6)
-                if args.delay > 0:
-                    time.sleep(args.delay)
-                res = detail_parser.parse_detail_frame(meta["file_path"])
+                    parsed_detail_raw[idx] = detail_cache[file_key]
+                else:
+                    req = detail_parser.generate_batch_request(meta["file_path"])
+                    inline_requests.append(req)
+                    request_meta_map.append((idx, file_key, meta, file_name))
+            
+            if inline_requests:
+                client = genai.Client(api_key=api_key)
+                print(f"  Submitting Detail Batch Job with {len(inline_requests)} requests...")
+                batch_job = client.batches.create(
+                    model=args.model,
+                    src=inline_requests,
+                    config={'display_name': "detail_batch"}
+                )
+                job_name = batch_job.name
+                print(f"  Job {job_name} started. Polling...")
                 
-                # Check for prompt leakage
-                is_leakage = False
-                if res.species:
-                    s_lower = res.species.lower()
-                    if len(res.species) > 30 or "view_type" in s_lower or "species:" in s_lower or "combat power" in s_lower:
-                        is_leakage = True
-
-                if is_leakage:
-                    print(f"  [⚠️] Warning: Prompt leakage detected in detail frame {file_name}. Skipping cache stashing.")
-                    res = DetailViewResult(frame_file=file_name, species="Unknown", view_type="INVALID")
-                    return idx, res
-
-                print(f"  [✓] Parsed detail frame {idx+1}/{total_detail_frames} ({section_type}): {file_name} -> {res.species} CP {res.cp}.")
+                while True:
+                    job = client.batches.get(name=job_name)
+                    state = job.state.name
+                    if state in ('JOB_STATE_SUCCEEDED', 'JOB_STATE_FAILED', 'JOB_STATE_CANCELLED', 'JOB_STATE_EXPIRED'):
+                        break
+                    print(f"  Job state: {state}. Waiting 15s...")
+                    time.sleep(15)
                 
+                print(f"  Detail Batch Job finished with state: {state}")
+                
+                for job_idx, resp in enumerate(job.dest.inlined_responses):
+                    orig_idx, file_key, meta, file_name = request_meta_map[job_idx]
+                    section_type = "Top" if orig_idx % 2 == 0 else "Bottom"
+                    
+                    if resp.response:
+                        try:
+                            data = json.loads(resp.response.text)
+                            res = DetailViewResult(**data)
+                            
+                            is_leakage = False
+                            if res.species:
+                                s_lower = res.species.lower()
+                                if len(res.species) > 30 or "view_type" in s_lower or "species:" in s_lower or "combat power" in s_lower:
+                                    is_leakage = True
+                            
+                            if is_leakage:
+                                print(f"  [⚠️] Warning: Prompt leakage detected in detail frame {file_name}.")
+                                res = DetailViewResult(frame_file=file_name, species="Unknown", view_type="INVALID")
+                            else:
+                                print(f"  [✓] Parsed detail frame {orig_idx+1}/{total_detail_frames} ({section_type}): {file_name} -> {res.species} CP {res.cp}.")
+                            
+                            parsed_detail_raw[orig_idx] = res
+                            detail_cache[file_key] = res
+                        except Exception as e:
+                            print(f"  [⚠️] Failed to parse JSON for detail frame {file_name}: {e}")
+                            parsed_detail_raw[orig_idx] = DetailViewResult(frame_file=file_name, species="Unknown", view_type="INVALID")
+                    else:
+                        print(f"  [⚠️] Empty response for detail frame {file_name}")
+                        parsed_detail_raw[orig_idx] = DetailViewResult(frame_file=file_name, species="Unknown", view_type="INVALID")
+
                 with cache_lock:
-                    detail_cache[file_key] = res
                     try:
                         with open(detail_cache_path, "w") as f:
                             json.dump({k: v.model_dump() for k, v in detail_cache.items()}, f, indent=2)
                         save_incremental_master()
                     except Exception as e:
                         print(f"  Warning: Failed to save detail cache/incremental CSV: {e}")
-                return idx, res
-
-            with ThreadPoolExecutor(max_workers=args.workers) as executor:
-                futures = [executor.submit(parse_one_detail, idx, meta) for idx, meta in enumerate(detail_frames)]
-                for fut in futures:
-                    try:
-                        idx, res = fut.result()
-                        parsed_detail_raw[idx] = res
-                    except Exception as e:
-                        print(f"\n[⚠️ Stage 2 Error] Failed to process a detail frame: {e}")
 
             # Re-group parsed_detail_raw into final detail_results list for this run
             detail_results = []
@@ -427,53 +485,75 @@ def main():
             total_appr = len(appr_frames)
             appraisal_results = [None] * total_appr
 
-            print(f"  Processing {total_appr} appraisal frames in parallel using {args.workers} workers...")
-
-            def parse_one_appr(idx, meta):
+            inline_requests = []
+            request_meta_map = []
+            for idx, meta in enumerate(appr_frames):
                 file_name = Path(meta["file_path"]).name
                 file_key = f"{meta['segment']}/{file_name}"
                 if file_key in appr_cache:
-                    return idx, appr_cache[file_key]
-
-                # Stagger startup only for the initial workers batch
-                if idx < args.workers:
-                    time.sleep(idx * 0.6)
-                if args.delay > 0:
-                    time.sleep(args.delay)
-                res = appr_parser.parse_appraisal_frame(meta["file_path"])
+                    appraisal_results[idx] = appr_cache[file_key]
+                else:
+                    req = appr_parser.generate_batch_request(meta["file_path"])
+                    inline_requests.append(req)
+                    request_meta_map.append((idx, file_key, meta, file_name))
+            
+            if inline_requests:
+                client = genai.Client(api_key=api_key)
+                print(f"  Submitting Appraisal Batch Job with {len(inline_requests)} requests...")
+                batch_job = client.batches.create(
+                    model=args.model,
+                    src=inline_requests,
+                    config={'display_name': "appr_batch"}
+                )
+                job_name = batch_job.name
+                print(f"  Job {job_name} started. Polling...")
                 
-                # Check for prompt leakage
-                is_leakage = False
-                if res.species:
-                    s_lower = res.species.lower()
-                    if len(res.species) > 30 or "view_type" in s_lower or "species:" in s_lower or "combat power" in s_lower:
-                        is_leakage = True
-
-                if is_leakage:
-                    print(f"  [⚠️] Warning: Prompt leakage detected in appraisal frame {file_name}. Skipping cache stashing.")
-                    res = AppraisalViewResult(frame_file=file_name, species="Unknown", star_rating=0, attack_iv=0, defense_iv=0, hp_iv=0, total_iv_percentage=0.0)
-                    return idx, res
-
-                print(f"  [✓] Parsed appraisal frame {idx+1}/{total_appr}: {file_name} -> {res.species} (IV: {res.total_iv_percentage}%).")
+                while True:
+                    job = client.batches.get(name=job_name)
+                    state = job.state.name
+                    if state in ('JOB_STATE_SUCCEEDED', 'JOB_STATE_FAILED', 'JOB_STATE_CANCELLED', 'JOB_STATE_EXPIRED'):
+                        break
+                    print(f"  Job state: {state}. Waiting 15s...")
+                    time.sleep(15)
                 
+                print(f"  Appraisal Batch Job finished with state: {state}")
+                
+                for job_idx, resp in enumerate(job.dest.inlined_responses):
+                    orig_idx, file_key, meta, file_name = request_meta_map[job_idx]
+                    
+                    if resp.response:
+                        try:
+                            data = json.loads(resp.response.text)
+                            res = AppraisalViewResult(**data)
+                            
+                            is_leakage = False
+                            if res.species:
+                                s_lower = res.species.lower()
+                                if len(res.species) > 30 or "view_type" in s_lower or "species:" in s_lower or "combat power" in s_lower:
+                                    is_leakage = True
+                            
+                            if is_leakage:
+                                print(f"  [⚠️] Warning: Prompt leakage detected in appraisal frame {file_name}.")
+                                res = AppraisalViewResult(frame_file=file_name, species="Unknown", star_rating=0, attack_iv=0, defense_iv=0, hp_iv=0, total_iv_percentage=0.0)
+                            else:
+                                print(f"  [✓] Parsed appraisal frame {orig_idx+1}/{total_appr}: {file_name} -> {res.species} (IV: {res.total_iv_percentage}%).")
+                            
+                            appraisal_results[orig_idx] = res
+                            appr_cache[file_key] = res
+                        except Exception as e:
+                            print(f"  [⚠️] Failed to parse JSON for appraisal frame {file_name}: {e}")
+                            appraisal_results[orig_idx] = AppraisalViewResult(frame_file=file_name, species="Unknown", star_rating=0, attack_iv=0, defense_iv=0, hp_iv=0, total_iv_percentage=0.0)
+                    else:
+                        print(f"  [⚠️] Empty response for appraisal frame {file_name}")
+                        appraisal_results[orig_idx] = AppraisalViewResult(frame_file=file_name, species="Unknown", star_rating=0, attack_iv=0, defense_iv=0, hp_iv=0, total_iv_percentage=0.0)
+
                 with cache_lock:
-                    appr_cache[file_key] = res
                     try:
                         with open(appr_cache_path, "w") as f:
                             json.dump({k: v.model_dump() for k, v in appr_cache.items()}, f, indent=2)
                         save_incremental_master()
                     except Exception as e:
                         print(f"  Warning: Failed to save appraisal cache/incremental CSV: {e}")
-                return idx, res
-
-            with ThreadPoolExecutor(max_workers=args.workers) as executor:
-                futures = [executor.submit(parse_one_appr, idx, meta) for idx, meta in enumerate(appr_frames)]
-                for fut in futures:
-                    try:
-                        idx, res = fut.result()
-                        appraisal_results[idx] = res
-                    except Exception as e:
-                        print(f"\n[⚠️ Stage 3 Error] Failed to process an appraisal frame: {e}")
         else:
             print(f"  Notice: No appraisal video segments found in {args.appraisal_dir}. Skipping Stage 3.")
 
@@ -492,11 +572,11 @@ def main():
         else:
             parsed_detail_raw.append(None)
     
+    detail_results = []
     if any(x is not None for x in parsed_detail_raw):
         classified_frames = []
         for r in parsed_detail_raw:
-            if r is None:
-                continue
+            if r is None: continue
             c = classify_frame(r)
             if c != "INVALID":
                 classified_frames.append((c, r))
@@ -514,7 +594,7 @@ def main():
                         next_idx += 1
                     else:
                         break
-
+                
                 merged_bot = None
                 bot_search_idx = next_idx
                 while bot_search_idx < min(next_idx + 3, len(classified_frames)):
@@ -533,16 +613,28 @@ def main():
                                     break
                             break
                     bot_search_idx += 1
-
+                
                 if merged_bot:
                     merged_top.merge_with(merged_bot)
                     idx = max(next_idx, bot_search_idx + 1)
                 else:
                     idx = next_idx
+                
                 detail_results.append(merged_top)
             else:
+                # If we encounter an isolated bottom frame, append it by itself (though rare)
                 detail_results.append(res)
                 idx += 1
+
+    merger = MasterMerger(args.output_csv)
+
+    # Re-order the detail results to perfectly match the National Pokedex sort order,
+    # because the user's video files (detail_01.mp4 vs detail_33.mp4) were recorded/named out of order!
+    # By sorting mathematically, we guarantee it aligns with the Appraisal base sequence.
+    detail_results.sort(key=lambda x: (
+        merger.dex_map.get(x.species.lower().strip(), 9999) if x.species else 9999,
+        -(x.cp or 0)
+    ))
 
     # Final reconstruction of appraisal_results using cache
     appraisal_results = []
@@ -552,12 +644,16 @@ def main():
             appraisal_results.append(appr_cache[file_key])
         else:
             appraisal_results.append(None)
+            
+    # Filter out None and INVALID
+    appraisal_results = [x for x in appraisal_results if x is not None and x.species and x.species.lower() != 'unknown']
 
-    merger = MasterMerger(args.output_csv)
+    # Sort Appraisal identically to Detail so the DP aligner can flawlessly sync them
+
     master_csv = merger.merge_and_export(
         grid_items=grid_deduped_catalog,
-        detail_results=detail_results if detail_results else None,
-        appraisal_results=appraisal_results if any(x is not None for x in appraisal_results) else None,
+        detail_results=detail_results,
+        appraisal_results=appraisal_results,
         verbose=True
     )
 

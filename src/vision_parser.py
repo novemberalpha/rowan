@@ -22,6 +22,8 @@ class PokemonGridItem(BaseModel):
         description="'shadow' if purple flame aura/symbol is visible, 'purified' if blue purified aura/symbol is visible, else 'none'"
     )
     is_favorite: bool = Field(default=False, description="True if yellow favorite star icon is visible")
+    has_tag: bool = Field(default=False, description="True if a small grey tag icon is visible next to the species name")
+    is_weather_boosted: bool = Field(default=False, description="True if a weather boost icon (small kite-shaped symbol) is visible near the CP")
     gender: Literal["male", "female", "genderless", "unknown"] = Field(
         default="unknown",
         description="Gender symbol: 'male', 'female', 'genderless', or 'unknown'"
@@ -68,6 +70,8 @@ class VisionParser:
                         is_shiny=False,
                         shadow_purified_state="none",
                         is_favorite=True,
+                        has_tag=False,
+                        is_weather_boosted=False,
                         gender="male",
                         form_or_costume=None,
                         row_index=1,
@@ -99,8 +103,9 @@ class VisionParser:
             mime_type = "image/png"
 
         prompt = """
-        Examine this Pokémon Go inventory box grid screenshot.
+        Examine this cleanly sliced image containing exactly 5 rows of Pokémon from the Pokémon Go inventory grid (15 Pokémon total).
         Extract every visible Pokémon card in grid reading order (top-left to bottom-right).
+        There are NO partial Pokémon cut off at the top or bottom of this image. It contains exactly 5 full rows.
         
         For each visible Pokémon card:
         - cp: integer value of CP (e.g., extract 1500 from 'CP 1500').
@@ -108,6 +113,8 @@ class VisionParser:
         - is_shiny: boolean (true if shiny sparkle icon ✨ is on the card background).
         - shadow_purified_state: 'shadow' if purple shadow aura/icon is visible, 'purified' if blue purified aura/icon is visible, else 'none'.
         - is_favorite: boolean (true if yellow favorite star icon ★ is on the card).
+        - has_tag: boolean (true if a grey tag icon is present next to the species name).
+        - is_weather_boosted: boolean (true if a weather boost icon is present near the CP).
         - gender: 'male', 'female', 'genderless', or 'unknown'.
         - form_or_costume: string if a costume/form is visible (e.g., Alolan, Galarian, Party Hat), else null.
         - row_index: 1-indexed row position in the visible grid.
@@ -145,6 +152,73 @@ class VisionParser:
 
         # Raise error if all retries exhausted to avoid silent empty results
         raise RuntimeError(f"Failed to parse frame {path.name} after {max_retries} attempts due to API limits or errors.")
+
+    def generate_batch_request(self, frame_path: str) -> dict:
+        """
+        Generates a dictionary for the `inline_requests` list used by the Gemini Batch API.
+        Does not perform synchronous API calls.
+        """
+        path = Path(frame_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Frame image not found: {path}")
+
+        from PIL import Image
+        import io
+
+        try:
+            with Image.open(path) as img:
+                if img.width > 600:
+                    w_percent = (600 / float(img.width))
+                    h_size = int((float(img.height) * float(w_percent)))
+                    img = img.resize((600, h_size), Image.Resampling.LANCZOS)
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=80)
+                image_bytes = buf.getvalue()
+                mime_type = "image/jpeg"
+        except Exception as e:
+            print(f"\n[VisionParser] Warning: PIL compression failed, falling back to raw upload: {e}")
+            with open(path, "rb") as f:
+                image_bytes = f.read()
+            mime_type = "image/png"
+
+        prompt = """
+        Examine this cleanly sliced image containing exactly 5 rows of Pokémon from the Pokémon Go inventory grid (15 Pokémon total).
+        Extract every visible Pokémon card in grid reading order (top-left to bottom-right).
+        There are NO partial Pokémon cut off at the top or bottom of this image. It contains exactly 5 full rows.
+        
+        For each visible Pokémon card:
+        - cp: integer value of CP (e.g., extract 1500 from 'CP 1500').
+        - species: English species name.
+        - is_shiny: boolean (true if shiny sparkle icon ✨ is on the card background).
+        - shadow_purified_state: 'shadow' if purple shadow aura/icon is visible, 'purified' if blue purified aura/icon is visible, else 'none'.
+        - is_favorite: boolean (true if yellow favorite star icon ★ is on the card).
+        - has_tag: boolean (true if a grey tag icon is present next to the species name).
+        - is_weather_boosted: boolean (true if a weather boost icon is present near the CP).
+        - gender: 'male', 'female', 'genderless', or 'unknown'.
+        - form_or_costume: string if a costume/form is visible (e.g., Alolan, Galarian, Party Hat), else null.
+        - row_index: 1-indexed row position in the visible grid.
+        - col_index: 1-indexed col position in the visible grid.
+        """
+
+        return {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        types.Part.from_text(text=prompt),
+                        types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+                    ]
+                }
+            ],
+            "config": {
+                "temperature": 0.1,
+                "response_mime_type": "application/json",
+                "response_schema": FrameAnalysisResult
+            }
+        }
 
 
 if __name__ == "__main__":

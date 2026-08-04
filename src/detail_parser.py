@@ -8,7 +8,7 @@ using Gemini Vision with Pydantic structured output.
 import os
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Literal
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
@@ -18,6 +18,13 @@ class DetailViewResult(BaseModel):
     view_type: str = Field(default="INVALID", description="Must be 'TOP', 'BOTTOM', or 'INVALID'. 'TOP' shows CP arc/species name. 'BOTTOM' shows moves list/catch location.")
     species: str = Field(default="Unknown", description="Pokémon species name")
     cp: int = Field(default=0, description="Combat Power (CP) integer")
+    is_favorite: bool = Field(default=False, description="True if yellow favorite star icon is visible (usually top right)")
+    is_shiny: bool = Field(default=False, description="True if shiny sparkle icon is visible near the Pokémon")
+    shadow_purified_state: Literal["none", "shadow", "purified"] = Field(
+        default="none", 
+        description="'shadow' if purple flame aura is visible, 'purified' if blue aura is visible, else 'none'"
+    )
+    form_or_costume: Optional[str] = Field(default=None, description="Special form or costume descriptor if present (e.g. 'Party Hat')")
     hp_current: Optional[int] = Field(default=None, description="The first integer in the HP string located directly below the species name (e.g. in '69 / 69 HP', hp_current is 69).")
     hp_max: Optional[int] = Field(default=None, description="The second integer in the HP string located directly below the species name (e.g. in '69 / 69 HP', hp_max is 69).")
     weight_kg: Optional[float] = Field(default=None, description="Weight in kg (float)")
@@ -42,6 +49,10 @@ class DetailViewResult(BaseModel):
         """Merges missing fields from another DetailViewResult into self."""
         if other.species and self.species == "Unknown": self.species = other.species
         if other.cp and self.cp == 0: self.cp = other.cp
+        if other.is_favorite and not self.is_favorite: self.is_favorite = True
+        if other.is_shiny and not self.is_shiny: self.is_shiny = True
+        if other.shadow_purified_state != "none" and self.shadow_purified_state == "none": self.shadow_purified_state = other.shadow_purified_state
+        if other.form_or_costume and not self.form_or_costume: self.form_or_costume = other.form_or_costume
         if other.hp_current is not None and self.hp_current is None: self.hp_current = other.hp_current
         if other.hp_max is not None and self.hp_max is None: self.hp_max = other.hp_max
         if other.weight_kg is not None and self.weight_kg is None: self.weight_kg = other.weight_kg
@@ -90,6 +101,10 @@ class DetailParser:
                 frame_file=path.name,
                 species="Tinkatink",
                 cp=351,
+                is_favorite=True,
+                is_shiny=False,
+                shadow_purified_state="none",
+                form_or_costume=None,
                 hp_current=77,
                 hp_max=77,
                 weight_kg=12.76,
@@ -191,6 +206,72 @@ class DetailParser:
                     time.sleep(3)
 
         raise RuntimeError(f"Failed to parse frame {path.name} after {max_retries} attempts due to API limits or errors.")
+
+    def generate_batch_request(self, frame_path: str) -> dict:
+        """
+        Generates a dictionary for the `inline_requests` list used by the Gemini Batch API.
+        Does not perform synchronous API calls.
+        """
+        path = Path(frame_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Frame image not found: {path}")
+
+        from PIL import Image
+        import io
+
+        try:
+            with Image.open(path) as img:
+                if img.width > 600:
+                    w_percent = (600 / float(img.width))
+                    h_size = int((float(img.height) * float(w_percent)))
+                    img = img.resize((600, h_size), Image.Resampling.LANCZOS)
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=80)
+                image_bytes = buf.getvalue()
+                mime_type = "image/jpeg"
+        except Exception as e:
+            print(f"\n[DetailParser] Warning: PIL compression failed, falling back to raw upload: {e}")
+            with open(path, "rb") as f:
+                image_bytes = f.read()
+            mime_type = "image/png"
+
+        prompt = """
+        Examine this Pokémon Go single-Pokémon Detail screen screenshot (may be top or bottom scrolled section).
+        Extract all visible attributes accurately into the structured output schema:
+        
+        1. view_type: Specify 'TOP' if the screenshot shows the upper portion of the Pokémon screen (with the CP value at the very top, Pokémon species name with a pencil edit icon, and the HP bar). Specify 'BOTTOM' if the screenshot shows the lower portion (with the moves list, catch location/date, or SWAP BUDDIES button). If it is a transition/blurry frame or cannot be determined, set view_type to 'INVALID'.
+        2. species: English Pokémon species name (if visible at top).
+        3. cp: Integer Combat Power value (e.g. 351).
+        4. hp_current & hp_max: Look directly below the species name for the HP string (e.g. '69 / 69 HP'). Extract the current HP value (the first number, e.g. 69) and maximum HP value (the second number, e.g. 69). Do NOT look anywhere else on the screen for this.
+        5. weight_kg & height_m: Float values.
+        6. types: List of type strings (e.g. ['FAIRY', 'STEEL'] or ['PSYCHIC']).
+        7. stardust_total, candy_name, candy_count, candy_xl_count: Stardust and candy stats if visible.
+        8. fast_move & fast_move_power: Fast attack move name and integer power (e.g., 'Fairy Wind', 9).
+        9. charge_move_1 & charge_move_1_power: Charge move name and integer power (e.g., 'Flash Cannon', 100).
+        10. charge_move_2 & charge_move_2_power: Second charge move if present.
+        11. catch_location & catch_date: Location string and date (e.g., '7/12/2026').
+        12. catch_method & event_tag: Method string (e.g., 'Caught through a GO Pass', 'Hatched', 'Caught') and Event tag (e.g. 'Pokémon GO Fest 2026').
+        """
+
+        return {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        types.Part.from_text(text=prompt),
+                        types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+                    ]
+                }
+            ],
+            "config": {
+                "temperature": 0.1,
+                "response_mime_type": "application/json",
+                "response_schema": DetailViewResult
+            }
+        }
 
 
 if __name__ == "__main__":

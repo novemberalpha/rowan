@@ -17,10 +17,13 @@ WIDTH=$(echo "$SIZE_OUTPUT" | grep -oE '[0-9]+x[0-9]+' | cut -d'x' -f1)
 HEIGHT=$(echo "$SIZE_OUTPUT" | grep -oE '[0-9]+x[0-9]+' | cut -d'x' -f2)
 
 X_CENTER=$(( WIDTH / 2 ))
-Y_START=$(( HEIGHT * 75 / 100 ))
-Y_END=$(( HEIGHT * 35 / 100 ))
-SWIPE_DURATION=400 # ms
-PAUSE_SEC=1.2
+# We perform a safe, overlapping 50% scroll (roughly 3 rows). 
+# This guarantees massive overlap between frames so the smart computer vision tracker can flawlessly stitch and deduplicate the grid.
+SWIPE_DIST=$(( HEIGHT * 50 / 100 ))
+Y_START=$(( HEIGHT * 80 / 100 ))
+Y_END=$(( Y_START - SWIPE_DIST ))
+SWIPE_DURATION=1000 # ms (faster drag prevents the OS from buffering and flicking)
+PAUSE_SEC=2.0
 
 # Custom overrides if provided as environment variables
 Y_START=${Y_START_OVERRIDE:-$Y_START}
@@ -28,7 +31,7 @@ Y_END=${Y_END_OVERRIDE:-$Y_END}
 
 echo "Using swipe config: X=$X_CENTER, Y1=$Y_START, Y2=$Y_END, duration=${SWIPE_DURATION}ms, pause=${PAUSE_SEC}s"
 
-OUTPUT_DIR="${1:-./captures}"
+OUTPUT_DIR="${1:-./captures_grid}"
 mkdir -p "$OUTPUT_DIR"
 
 SEGMENT_NUM=1
@@ -43,7 +46,7 @@ cleanup() {
   echo "---------------------------------------------------"
   echo "Stopping screen recording and saving segment..."
   adb -s "$DEVICE_ID" shell pkill -2 screenrecord || true
-  sleep 1
+  sleep 4
   if [ -n "${REMOTE_FILE:-}" ] && [ -n "${LOCAL_FILE:-}" ]; then
     echo "Pulling final segment $REMOTE_FILE to $LOCAL_FILE..."
     adb -s "$DEVICE_ID" pull "$REMOTE_FILE" "$LOCAL_FILE" 2>/dev/null || true
@@ -85,13 +88,44 @@ while true; do
       break
     fi
 
+    # We use a Monkey script to simulate a perfect drag-and-hold gesture.
+    # By holding the 'finger' still for 500ms at the end of the swipe before lifting,
+    # we completely kill all kinetic scroll momentum in Android.
+    MONKEY_FILE="/tmp/pogo_swipe.txt"
+    echo "type= raw events" > "$MONKEY_FILE"
+    echo "count= 1" >> "$MONKEY_FILE"
+    echo "speed= 1.0" >> "$MONKEY_FILE"
+    echo "start data >>" >> "$MONKEY_FILE"
+    
+    # Generate monotonically increasing timestamps to feed Android's VelocityTracker.
+    # Passing 0 for eventTime causes Android to calculate infinite velocity on lift-off!
+    TIME=10000000
+    # Touch DOWN
+    echo "DispatchPointer($TIME, $TIME, 0, $X_CENTER, $Y_START, 1, 1, -1, 1, 1, 0, 0)" >> "$MONKEY_FILE"
+    
+    # Drag MOVE (interpolate in 20 steps for smoothness)
+    STEPS=20
+    for (( i=1; i<=STEPS; i++ )); do
+      Y_CUR=$(( Y_START - (Y_START - Y_END) * i / STEPS ))
+      TIME=$(( TIME + 25 ))
+      echo "DispatchPointer(10000000, $TIME, 2, $X_CENTER, $Y_CUR, 1, 1, -1, 1, 1, 0, 0)" >> "$MONKEY_FILE"
+      echo "UserWait(25)" >> "$MONKEY_FILE"
+    done
+    
+    # The crucial HOLD (wait 500ms without lifting to stop the fling)
+    TIME=$(( TIME + 500 ))
+    echo "UserWait(500)" >> "$MONKEY_FILE"
+    
+    # Touch UP
+    echo "DispatchPointer(10000000, $TIME, 1, $X_CENTER, $Y_END, 1, 1, -1, 1, 1, 0, 0)" >> "$MONKEY_FILE"
+
+    # Execute the custom drag gesture
+    adb -s "$DEVICE_ID" push "$MONKEY_FILE" /sdcard/pogo_swipe.txt > /dev/null 2>&1
+    adb -s "$DEVICE_ID" shell monkey -f /sdcard/pogo_swipe.txt 1 > /dev/null 2>&1
+    
     SWIPE_COUNT=$(( SWIPE_COUNT + 1 ))
-    adb -s "$DEVICE_ID" shell input swipe "$X_CENTER" "$Y_START" "$X_CENTER" "$Y_END" "$SWIPE_DURATION"
     sleep "$PAUSE_SEC"
   done
-
-  # Gracefully stop recording on device
-  adb -s "$DEVICE_ID" shell pkill -2 screenrecord || kill -2 "$RECORD_PID" || true
   wait "$RECORD_PID" 2>/dev/null || true
   sleep 1
 
