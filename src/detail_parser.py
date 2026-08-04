@@ -207,37 +207,11 @@ class DetailParser:
 
         raise RuntimeError(f"Failed to parse frame {path.name} after {max_retries} attempts due to API limits or errors.")
 
-    def generate_batch_request(self, frame_path: str) -> dict:
+    def generate_batch_request(self, file_uri: str, mime_type: str = "image/jpeg") -> dict:
         """
         Generates a dictionary for the `inline_requests` list used by the Gemini Batch API.
         Does not perform synchronous API calls.
         """
-        path = Path(frame_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Frame image not found: {path}")
-
-        from PIL import Image
-        import io
-
-        try:
-            with Image.open(path) as img:
-                if img.width > 600:
-                    w_percent = (600 / float(img.width))
-                    h_size = int((float(img.height) * float(w_percent)))
-                    img = img.resize((600, h_size), Image.Resampling.LANCZOS)
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=80)
-                image_bytes = buf.getvalue()
-                mime_type = "image/jpeg"
-        except Exception as e:
-            print(f"\n[DetailParser] Warning: PIL compression failed, falling back to raw upload: {e}")
-            with open(path, "rb") as f:
-                image_bytes = f.read()
-            mime_type = "image/png"
-
         prompt = """
         Examine this Pokémon Go single-Pokémon Detail screen screenshot (may be top or bottom scrolled section).
         Extract all visible attributes accurately into the structured output schema:
@@ -262,7 +236,7 @@ class DetailParser:
                     "role": "user",
                     "parts": [
                         types.Part.from_text(text=prompt),
-                        types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+                        types.Part.from_uri(file_uri=file_uri, mime_type=mime_type)
                     ]
                 }
             ],
