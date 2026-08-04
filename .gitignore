@@ -40,3 +40,10 @@ test_extract_detail/
 .idea/
 *.swp
 *.swo
+
+captures_grid/
+scratch/
+archive/
+data/
+grid_debug_log.txt
+scripts/tools/stitch_test/

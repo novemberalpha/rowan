@@ -20,7 +20,7 @@ X_START=$(( WIDTH * 85 / 100 ))
 X_END=$(( WIDTH * 15 / 100 ))
 Y_LEVEL=$(( HEIGHT * 50 / 100 ))
 SWIPE_DURATION=300 # ms
-PAUSE_SEC=1.0
+PAUSE_SEC=2.0
 
 echo "Using appraisal swipe left config: X1=$X_START -> X2=$X_END, Y=$Y_LEVEL, duration=${SWIPE_DURATION}ms, pause=${PAUSE_SEC}s"
 
@@ -28,7 +28,7 @@ OUTPUT_DIR="${1:-./captures_appraisal}"
 mkdir -p "$OUTPUT_DIR"
 
 # Auto-detect starting segment number
-MAX_SEG=$(find "$OUTPUT_DIR" -name "appr_*.mp4" -exec basename {} \; 2>/dev/null | grep -oE '[0-9]+' | sort -rn | head -n1 | sed 's/^0//')
+MAX_SEG=$(find "$OUTPUT_DIR" -name "appr_*.mp4" -exec basename {} \; 2>/dev/null | grep -oE '[0-9]+' | sort -rn | head -n1 | sed 's/^0//' || true)
 if [ -n "$MAX_SEG" ]; then
   SEGMENT_NUM=$(( MAX_SEG + 1 ))
   echo "Auto-detected existing segments. Resuming at segment number $SEGMENT_NUM..."
@@ -47,7 +47,7 @@ cleanup() {
   echo "---------------------------------------------------"
   echo "Stopping appraisal recording and saving segment..."
   adb -s "$DEVICE_ID" shell pkill -2 screenrecord || true
-  sleep 1
+  sleep 4
   if [ -n "${REMOTE_FILE:-}" ] && [ -n "${LOCAL_FILE:-}" ]; then
     echo "Pulling final segment $REMOTE_FILE to $LOCAL_FILE..."
     adb -s "$DEVICE_ID" pull "$REMOTE_FILE" "$LOCAL_FILE" 2>/dev/null || true
@@ -95,12 +95,22 @@ while true; do
   done
 
   # Gracefully stop recording on device
-  adb -s "$DEVICE_ID" shell pkill -2 screenrecord || kill -2 "$RECORD_PID" || true
+  adb -s "$DEVICE_ID" shell pkill -2 screenrecord 2>/dev/null || kill -2 "$RECORD_PID" || true
   wait "$RECORD_PID" 2>/dev/null || true
   sleep 1
 
   echo "  Pulling $REMOTE_FILE to $LOCAL_FILE..."
   adb -s "$DEVICE_ID" pull "$REMOTE_FILE" "$LOCAL_FILE"
+  
+  # Validate file size to detect crashes
+  FILE_SIZE=$(stat -c%s "$LOCAL_FILE" 2>/dev/null || stat -f%z "$LOCAL_FILE" 2>/dev/null || echo "0")
+  if [ "$FILE_SIZE" -lt 1000 ]; then
+      echo "CRITICAL ERROR: Pulled video file $LOCAL_FILE is empty or corrupted ($FILE_SIZE bytes)!"
+      echo "The device screenrecord process likely crashed. Aborting."
+      rm -f "$LOCAL_FILE"
+      exit 1
+  fi
+  
   adb -s "$DEVICE_ID" shell rm "$REMOTE_FILE"
   echo "  Completed appraisal segment $SEGMENT_NUM ($SWIPE_COUNT appraisals swiped)."
   echo "---------------------------------------------------"

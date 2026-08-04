@@ -8,7 +8,7 @@ Parses Team Leader Appraisal screen screenshots to extract exact IV values
 import os
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Literal
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
@@ -17,6 +17,13 @@ class AppraisalViewResult(BaseModel):
     frame_file: str = Field(description="Filename of the analyzed screenshot")
     species: str = Field(description="Pokémon species name")
     cp: int = Field(description="Combat Power (CP) integer")
+    is_favorite: bool = Field(default=False, description="True if yellow favorite star icon is visible (usually top right)")
+    is_shiny: bool = Field(default=False, description="True if shiny sparkle icon is visible near the Pokémon")
+    shadow_purified_state: Literal["none", "shadow", "purified"] = Field(
+        default="none", 
+        description="'shadow' if purple flame aura is visible, 'purified' if blue aura is visible, else 'none'"
+    )
+    form_or_costume: Optional[str] = Field(default=None, description="Special form or costume descriptor if present (e.g. 'Party Hat')")
     star_rating: int = Field(description="Star rating badge: 0, 1, 2, 3, or 4 (4 represents perfect 100% red hundo badge)")
     attack_iv: int = Field(description="Attack IV stat bar fill integer from 0 to 15")
     defense_iv: int = Field(description="Defense IV stat bar fill integer from 0 to 15")
@@ -56,6 +63,10 @@ class AppraisalParser:
                 frame_file=path.name,
                 species="Tinkatink",
                 cp=351,
+                is_favorite=True,
+                is_shiny=False,
+                shadow_purified_state="none",
+                form_or_costume=None,
                 star_rating=3,
                 attack_iv=att,
                 defense_iv=deff,
@@ -153,6 +164,47 @@ class AppraisalParser:
                     time.sleep(3)
 
         raise RuntimeError(f"Failed to parse frame {path.name} after {max_retries} attempts due to API limits or errors.")
+
+    def generate_batch_request(self, file_uri: str, mime_type: str = "image/jpeg") -> dict:
+        """
+        Generates a dictionary for the `inline_requests` list used by the Gemini Batch API.
+        Does not perform synchronous API calls.
+        """
+        prompt = """
+        Examine this Pokémon Go Team Leader Appraisal screen screenshot.
+        Extract the exact IV (Individual Value) stats for Attack, Defense, and HP from the 3 horizontal stat bars.
+        
+        Bar Measurement Rules:
+        - Each of the 3 stat bars (Attack, Defense, HP) is divided into 3 equal segments (0-5, 5-10, 10-15).
+        - Full max bar (solid red/orange) = 15.
+        - Empty bar = 0.
+        - Measure the exact fill level on a scale from 0 to 15.
+        
+        Also extract:
+        1. species: Pokémon species name displayed at top.
+        2. cp: Integer Combat Power value.
+        3. star_rating: Count the orange stars in the circular badge (0, 1, 2, or 3). If the badge is red with 3 stars (perfect 100%), return 4.
+        4. attack_iv, defense_iv, hp_iv: Integers from 0 to 15.
+        5. total_iv_percentage: Float calculated as ((attack_iv + defense_iv + hp_iv) / 45.0) * 100.0.
+        6. catch_date & catch_location: From the bottom speech bubble text if visible.
+        """
+
+        return {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        types.Part.from_text(text=prompt),
+                        types.Part.from_uri(file_uri=file_uri, mime_type=mime_type)
+                    ]
+                }
+            ],
+            "config": {
+                "temperature": 0.1,
+                "response_mime_type": "application/json",
+                "response_schema": AppraisalViewResult
+            }
+        }
 
 
 if __name__ == "__main__":

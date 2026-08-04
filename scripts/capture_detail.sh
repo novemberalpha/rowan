@@ -26,8 +26,9 @@ X_NEXT_START=$(( WIDTH * 85 / 100 ))
 X_NEXT_END=$(( WIDTH * 15 / 100 ))
 Y_NEXT_LEVEL=$(( HEIGHT * 50 / 100 ))
 
-SWIPE_DURATION=350 # ms
-PAUSE_SEC=1.0
+SWIPE_DURATION_V=1000 # ms (slower drag for vertical scroll)
+SWIPE_DURATION_H=300  # ms (fast flick for horizontal next Pokémon)
+PAUSE_SEC=2.5
 
 echo "Using 2-step detail capture sequence per Pokémon:"
 echo "  Step A (Scroll Down): Y1=$Y_SCROLL_START -> Y2=$Y_SCROLL_END (X=$X_CENTER)"
@@ -38,7 +39,7 @@ OUTPUT_DIR="${1:-./captures_detail}"
 mkdir -p "$OUTPUT_DIR"
 
 # Auto-detect starting segment number
-MAX_SEG=$(find "$OUTPUT_DIR" -name "detail_*.mp4" -exec basename {} \; 2>/dev/null | grep -oE '[0-9]+' | sort -rn | head -n1 | sed 's/^0//')
+MAX_SEG=$(find "$OUTPUT_DIR" -name "detail_*.mp4" -exec basename {} \; 2>/dev/null | grep -oE '[0-9]+' | sort -rn | head -n1 | sed 's/^0//' || true)
 if [ -n "$MAX_SEG" ]; then
   SEGMENT_NUM=$(( MAX_SEG + 1 ))
   echo "Auto-detected existing segments. Resuming at segment number $SEGMENT_NUM..."
@@ -57,11 +58,11 @@ cleanup() {
   echo "---------------------------------------------------"
   echo "Stopping detail recording and saving segment..."
   adb -s "$DEVICE_ID" shell pkill -2 screenrecord || true
-  sleep 1
+  sleep 4
   if [ -n "${REMOTE_FILE:-}" ] && [ -n "${LOCAL_FILE:-}" ]; then
     echo "Pulling final segment $REMOTE_FILE to $LOCAL_FILE..."
-    adb -s "$DEVICE_ID" pull "$REMOTE_FILE" "$LOCAL_FILE" 2>/devnull || true
-    adb -s "$DEVICE_ID" shell rm "$REMOTE_FILE" 2>/devnull || true
+    adb -s "$DEVICE_ID" pull "$REMOTE_FILE" "$LOCAL_FILE" 2>/dev/null || true
+    adb -s "$DEVICE_ID" shell rm "$REMOTE_FILE" 2>/dev/null || true
   fi
   echo "Detail capture session finished! Video segments saved in $OUTPUT_DIR"
   echo "---------------------------------------------------"
@@ -100,17 +101,19 @@ while true; do
 
     POKEMON_COUNT=$(( POKEMON_COUNT + 1 ))
 
-    # --- Step 1: Record Top Section, then Scroll Down current page ---
-    sleep "$PAUSE_SEC" # Pause to capture top section
-    adb -s "$DEVICE_ID" shell input swipe "$X_CENTER" "$Y_SCROLL_START" "$X_CENTER" "$Y_SCROLL_END" "$SWIPE_DURATION"
+    # --- Step 1: Capture Top ---
+    sleep "$PAUSE_SEC"
     
-    # --- Step 2: Record Bottom Section (moves, location, date), then Swipe Left to Next Pokémon ---
-    sleep "$PAUSE_SEC" # Pause to capture bottom section
-    adb -s "$DEVICE_ID" shell input swipe "$X_NEXT_START" "$Y_NEXT_LEVEL" "$X_NEXT_END" "$Y_NEXT_LEVEL" "$SWIPE_DURATION"
+    # --- Step 2: Swipe to Bottom ---
+    adb -s "$DEVICE_ID" shell input swipe "$X_CENTER" "$Y_SCROLL_START" "$X_CENTER" "$Y_SCROLL_END" "$SWIPE_DURATION_V"
+    sleep "$PAUSE_SEC" # Pause to allow image to stabilize and capture Bottom
+    
+    # --- Step 3: Swipe to Next Pokémon ---
+    adb -s "$DEVICE_ID" shell input swipe "$X_NEXT_START" "$Y_NEXT_LEVEL" "$X_NEXT_END" "$Y_NEXT_LEVEL" "$SWIPE_DURATION_H"
   done
 
   # Gracefully stop recording on device
-  adb -s "$DEVICE_ID" shell pkill -2 screenrecord || kill -2 "$RECORD_PID" || true
+  adb -s "$DEVICE_ID" shell pkill -2 screenrecord 2>/dev/null || kill -2 "$RECORD_PID" || true
   wait "$RECORD_PID" 2>/dev/null || true
   sleep 1
 
